@@ -1,0 +1,10 @@
+﻿  main.cpp
+  Generating code
+  1 of 693 functions ( 0.1%) were compiled, the rest were copied from previous compilation.
+    0 functions were new in current compilation
+    2 functions had inline decision re-evaluated but remain unchanged
+  Finished generating code
+  test_auto.vcxproj -> C:\wyx\Proj\test_auto\x64\Release\test_auto.exe
+  Copying ONNX Runtime and OpenVINO EP runtime DLLs to output directory
+  0 File(s) copied
+  0 File(s) copied
