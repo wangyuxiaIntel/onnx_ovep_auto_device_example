@@ -21,6 +21,7 @@
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -107,6 +108,50 @@ const char* HwTypeToString(OrtHardwareDeviceType type) {
     }
 }
 
+// Parse the device-priority list out of an OpenVINO device string.
+//
+//   "AUTO:NPU,CPU" -> [NPU, CPU]   (order == priority)
+//   "AUTO"         -> []           (no constraint: use every available device)
+//   "NPU"          -> [NPU]
+//
+// The returned order matters: it is the order in which the OrtEpDevice
+// instances are handed to SessionOptionsAppendExecutionProvider_V2, and that
+// array is what actually drives OpenVINO AUTO's device priority. The
+// "device_type" provider option is ignored by this plugin EP.
+std::vector<OrtHardwareDeviceType> ParseDevicePriority(const std::string& device) {
+    // Normalize: upper-case and strip blanks. Device names are ASCII only.
+    std::string d;
+    for (char c : device) {
+        if (c == ' ' || c == '\t') continue;
+        d += static_cast<char>(
+            std::toupper(static_cast<unsigned char>(c)));
+    }
+
+    if (d.rfind("AUTO:", 0) == 0) {
+        d.erase(0, 5);  // strip the "AUTO:" prefix, keep the priority list
+    } else if (d == "AUTO") {
+        return {};      // bare AUTO -> no explicit constraint
+    }
+
+    std::vector<OrtHardwareDeviceType> order;
+    for (size_t pos = 0; pos <= d.size();) {
+        size_t comma = d.find(',', pos);
+        std::string tok = d.substr(pos, comma - pos);  // npos-safe
+
+        if (tok == "NPU") {
+            order.push_back(OrtHardwareDeviceType_NPU);
+        } else if (tok == "GPU") {
+            order.push_back(OrtHardwareDeviceType_GPU);
+        } else if (tok == "CPU") {
+            order.push_back(OrtHardwareDeviceType_CPU);
+        }
+
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return order;
+}
+
 // Return the directory that contains the current executable.
 std::string GetExecutableDir() {
 #ifdef _WIN32
@@ -188,40 +233,79 @@ int main(int argc, char** argv) {
         std::cout << "[DEBUG] Requested device \"" << args.device
                   << "\" -> selecting EP \"" << target_ep_name << "\"\n";
 
-        // Collect all matching OpenVINO EP devices, keyed by their hardware type.
-        std::vector<const OrtEpDevice*> openvino_devices;
+        // Collect the candidate EP devices that belong to the chosen EP.
+        // EpDevice_EpName returns the EP name string for the device, e.g.
+        // "OpenVINOExecutionProvider", "OpenVINOExecutionProvider.AUTO" or
+        // "CPUExecutionProvider".
+        std::vector<const OrtEpDevice*> candidates;
         for (size_t i = 0; i < num_ep_devices; ++i) {
-            // EpDevice_EpName returns the EP name string for the device, e.g.
-            // "OpenVINOExecutionProvider", "OpenVINOExecutionProvider.AUTO" or
-            // "CPUExecutionProvider".
             const char* ep_name = ortApi.EpDevice_EpName(ep_devices[i]);
             if (std::strcmp(ep_name, target_ep_name) == 0) {
-                openvino_devices.push_back(ep_devices[i]);
+                candidates.push_back(ep_devices[i]);
             }
         }
 
-        // --- Diagnostic: print the filtered OpenVINO devices ---
-        std::cout << "[DEBUG] openvino_devices matched "
-                  << openvino_devices.size() << " device(s):\n";
-        for (size_t i = 0; i < openvino_devices.size(); ++i) {
-            const OrtEpDevice* dev = openvino_devices[i];
-            const OrtHardwareDevice* hw = ortApi.EpDevice_Device(dev);
-            std::cout << "[DEBUG]   openvino_devices[" << i << "] = "
-                      << static_cast<const void*>(dev) << " | HwType="
-                      << HwTypeToString(ortApi.HardwareDevice_Type(hw))
-                      << "\n";
-        }
-        std::cout << std::endl;
-
-        if (openvino_devices.empty()) {
+        if (candidates.empty()) {
             std::cerr << "Error: no EP device found with name \""
                       << target_ep_name << "\".\n";
             return 2;
         }
 
-        // 3. Append the OpenVINO EP. Device selection is passed straight through
-        // to OpenVINO via the "device_type" provider option (e.g. the value
-        // "AUTO:NPU,CPU" is an OpenVINO device string).
+        // Honour the priority list from the device string. The OrtEpDevice
+        // array passed to AppendExecutionProvider_V2 is the ONLY thing that
+        // selects devices: its contents form the candidate set and its order
+        // is the priority. So "AUTO:NPU,CPU" becomes exactly [NPU, CPU] and
+        // GPU is excluded.
+        std::vector<OrtHardwareDeviceType> priority =
+            ParseDevicePriority(args.device);
+
+        std::vector<const OrtEpDevice*> openvino_devices;
+        if (priority.empty()) {
+            // Bare "AUTO" (or an unrecognized string): no constraint, let the
+            // meta-device consider every device the EP exposes.
+            openvino_devices = candidates;
+        } else {
+            for (OrtHardwareDeviceType want : priority) {
+                for (const OrtEpDevice* dev : candidates) {
+                    const OrtHardwareDevice* hw = ortApi.EpDevice_Device(dev);
+                    if (ortApi.HardwareDevice_Type(hw) != want) continue;
+                    if (std::find(openvino_devices.begin(),
+                                  openvino_devices.end(),
+                                  dev) == openvino_devices.end()) {
+                        openvino_devices.push_back(dev);
+                    }
+                }
+            }
+            if (openvino_devices.empty()) {
+                std::cerr << "Warning: no device matched \"" << args.device
+                          << "\"; falling back to all devices of \""
+                          << target_ep_name << "\".\n";
+                openvino_devices = candidates;
+            }
+        }
+
+        // --- Diagnostic: print the selected devices, in priority order ---
+        std::cout << "[DEBUG] selected " << openvino_devices.size()
+                  << " device(s) of " << candidates.size()
+                  << " candidate(s), in priority order:\n";
+        for (size_t i = 0; i < openvino_devices.size(); ++i) {
+            const OrtEpDevice* dev = openvino_devices[i];
+            const OrtHardwareDevice* hw = ortApi.EpDevice_Device(dev);
+            std::cout << "[DEBUG]   #" << i << " (priority " << (i + 1)
+                      << ") = " << static_cast<const void*>(dev)
+                      << " | HwType="
+                      << HwTypeToString(ortApi.HardwareDevice_Type(hw))
+                      << "\n";
+        }
+        std::cout << std::endl;
+
+        // 3. Append the OpenVINO EP.
+        //
+        // Device selection is driven entirely by the openvino_devices array
+        // built above. The "device_type" provider option is deliberately NOT
+        // passed: this plugin EP ignores it ("Provider option device_type is
+        // ignored. Please pass one of the enumerated EP device to
+        // AppendExecutionProvider_V2 for device selection.").
         //
         // The OpenVINO compile cache is enabled by passing "CACHE_DIR" through
         // the "load_config" provider option (this plugin EP ignores a direct
@@ -251,11 +335,11 @@ int main(int argc, char** argv) {
         std::cout << "[DEBUG] OpenVINO load_config = " << load_config << "\n";
 
         Ort::SessionOptions session_options;
-        const char* keys[] = {"device_type", "load_config"};
-        const char* values[] = {args.device.c_str(), load_config.c_str()};
+        const char* keys[] = {"load_config"};
+        const char* values[] = {load_config.c_str()};
         Ort::ThrowOnError(ortApi.SessionOptionsAppendExecutionProvider_V2(
             session_options, env, openvino_devices.data(),
-            openvino_devices.size(), keys, values, 2));
+            openvino_devices.size(), keys, values, 1));
 
         // 4. Create the session.
         using clock = std::chrono::high_resolution_clock;
